@@ -91,32 +91,37 @@ enum awemgr_rc  awemgr_get_target_info(struct awemgr_data* mgr_p, awemgr_targeti
     AWEMGR_FAIL_ON_HANDLE_NULL(mgr_p);
     AWEMGR_FAIL_ON_HANDLE_NULL(info_buffer);
 
-    unsigned int* instance_numbers = NULL;
-    enum awemgr_rc rc = get_awe_instance_ids(mgr_p, &info_buffer->nr_awe_instances, &instance_numbers);
+    unsigned int instance_numbers[MAX_AWEMGR_INSTANCES] = { 0 };
+    enum awemgr_rc rc = get_awe_instance_ids(mgr_p, &info_buffer->nr_awe_instances, instance_numbers);
     if (rc != awemgr_RC_OK)
         return rc;
 
     AWEMGR_API_LOGD("Found %d instances", info_buffer->nr_awe_instances);
 
     struct awecmd_st *buf_p = NULL;
+    unsigned int nr_filled = 0;
 
-
-    for (unsigned int idx = 0; idx < info_buffer->nr_awe_instances; idx++)
+    // the count is validated by get_awe_instance_ids(), the 2nd bound protects info_buffer->instance[]
+    for (unsigned int idx = 0; (idx < info_buffer->nr_awe_instances) && (idx < MAX_AWEMGR_INSTANCES); idx++)
     {
         unsigned int endpoint = instance_numbers[idx]/16;
         unsigned int instance = instance_numbers[idx]%16;
         AWEMGR_API_LOGI(" Endpoint %d Instance %d", endpoint, instance);
         // call awe_CMD to construct tuning message
 
-        AWEMGR_FAIL_ON_ACQUIRE_BUFFER(awecomm_get_cmdbuf(mgr_p->comm_2_awe, AWEMGR_CHANNEL_0, &buf_p));
+        if (awecomm_get_cmdbuf(mgr_p->comm_2_awe, AWEMGR_CHANNEL_0, &buf_p) != AWECOMM_RC_OK)
+        {
+            rc = awemgr_RC_ERR;
+            break;
+        }
         awecmd_getTargetInfo(buf_p, endpoint, instance);
         // todo: "todo: ctx_p->instanceId currently not endpointId. Fix me! Variable renaming should be done to be more consistent
 
         unsigned int target_info_data[60] = { 0 };
         unsigned int nr_words_obtained = 0;
 
-        enum awemgr_rc rc = safe_transact(mgr_p->comm_2_awe, buf_p,
-            target_info_data, sizeof(target_info_data), &nr_words_obtained);
+        rc = safe_transact(mgr_p->comm_2_awe, buf_p,
+            target_info_data, sizeof(target_info_data) / sizeof(target_info_data[0]), &nr_words_obtained);
 
         (void) awecomm_release_lock(mgr_p->comm_2_awe);
 
@@ -129,13 +134,17 @@ enum awemgr_rc  awemgr_get_target_info(struct awemgr_data* mgr_p, awemgr_targeti
         AWEMGR_API_LOGI("%s", target_info_s);
 
         // also get extended info
-        AWEMGR_FAIL_ON_ACQUIRE_BUFFER(awecomm_get_cmdbuf(mgr_p->comm_2_awe, AWEMGR_CHANNEL_0, &buf_p));
+        if (awecomm_get_cmdbuf(mgr_p->comm_2_awe, AWEMGR_CHANNEL_0, &buf_p) != AWECOMM_RC_OK)
+        {
+            rc = awemgr_RC_ERR;
+            break;
+        }
         awecmd_getExtendedInfo(buf_p, endpoint, instance);
 
         unsigned int extended_info_data[13] = { 0 };
 
         rc = safe_transact(mgr_p->comm_2_awe, buf_p,
-            extended_info_data, sizeof(extended_info_data), &nr_words_obtained);
+            extended_info_data, sizeof(extended_info_data) / sizeof(extended_info_data[0]), &nr_words_obtained);
         (void) awecomm_release_lock(mgr_p->comm_2_awe);
 
         if (rc != awemgr_RC_OK)
@@ -144,7 +153,14 @@ enum awemgr_rc  awemgr_get_target_info(struct awemgr_data* mgr_p, awemgr_targeti
         }
 
         copy_internal_info_to_extern(instance, (TargetInfo*)target_info_data, (ExtendedInfo*)extended_info_data, &(info_buffer->instance[idx]));
+        nr_filled++;
     }
 
-    return awemgr_RC_OK;
+    if (rc != awemgr_RC_OK)
+    {
+        // only report the instances whose information is complete
+        info_buffer->nr_awe_instances = nr_filled;
+    }
+
+    return rc;
 }

@@ -27,8 +27,10 @@
 #include "types/awemgr_data.h"
 #include "awe_comm.h"       // for awecomm_transact
 #include "awe_cmd.h"        // for awecmd_response_getData
-#include <math.h>           // for fmod and fabs
+#include <math.h>           // for fmod, fabs, floor, round, isnan
+#include <float.h>          // for FLT_EPSILON
 #include <inttypes.h>       // for PRId64
+#include <string.h>         // for memcpy
 
 #if defined(_MSC_VER)
 static __declspec(thread) awecore_error_t awemgr_tls_error = {0, "No Error"};
@@ -188,9 +190,10 @@ float awemgr_getCpuPercentage(awemgr_cpuinfo* cpu_p)
     return 100.0f * (float)(unsigned)(cpu_p->AverageCycles>>8) / (float)(unsigned)(cpu_p->TimePerProcess>>8);
 }
 
-enum awemgr_rc get_awe_instance_ids(struct awemgr_data* mgr_p, unsigned int *nr_awe_instances_p, unsigned int** instance_numbers_pp)
+enum awemgr_rc get_awe_instance_ids(struct awemgr_data* mgr_p, unsigned int *nr_awe_instances_p, unsigned int instance_numbers[MAX_AWEMGR_INSTANCES])
 {
-    static unsigned int rx_buffer[16];  // this is also the result buffer
+    // nr of instances followed by up to MAX_AWEMGR_INSTANCES instance ids; local, so concurrent callers do not share it
+    unsigned int rx_buffer[MAX_AWEMGR_INSTANCES + 1U] = { 0 };
 
     *nr_awe_instances_p = 0;
 
@@ -202,7 +205,7 @@ enum awemgr_rc get_awe_instance_ids(struct awemgr_data* mgr_p, unsigned int *nr_
     awecmd_getNrCores(buf_p, 0, 0);
 
     // the response is encoded into rx_buffer (1: nr of cores, 2++: instance nr )
-    unsigned int rx_words_received;
+    unsigned int rx_words_received = 0;
     enum awemgr_rc rc = safe_transact(mgr_p->comm_2_awe, buf_p, rx_buffer, sizeof(rx_buffer) / sizeof(rx_buffer[0]), &rx_words_received);
 
     (void) awecomm_release_lock(mgr_p->comm_2_awe);
@@ -213,150 +216,340 @@ enum awemgr_rc get_awe_instance_ids(struct awemgr_data* mgr_p, unsigned int *nr_
         return rc;
     }
 
+    // never trust the instance count: callers index fixed size arrays with it
+    if ((rx_words_received == 0U) ||
+        (rx_buffer[0] > MAX_AWEMGR_INSTANCES) ||
+        (rx_buffer[0] > (rx_words_received - 1U)))
+    {
+        AWEMGR_API_LOGE("Invalid number of instances: %u (%u words received, max. %u instances)",
+            (rx_words_received > 0U) ? rx_buffer[0] : 0U, rx_words_received, (unsigned int)MAX_AWEMGR_INSTANCES);
+        return awemgr_RC_ERR;
+    }
+
+    for (unsigned int idx = 0U; idx < rx_buffer[0]; idx++)
+    {
+        instance_numbers[idx] = rx_buffer[idx + 1U];
+    }
     *nr_awe_instances_p = rx_buffer[0];
-    *instance_numbers_pp = &rx_buffer[1];
 
     return awemgr_RC_OK;
 }
 
-float fract32_to_float(int v)
+// resolution (one LSB) of the fixed-point formats
+#define FRACT32_LSB (1.0 / 2147483648.0)    // 2^-31
+#define FRACT16_LSB (1.0 / 32768.0)         // 2^-15
+
+// Converts to a fixed-point value with the given resolution: rounded to the nearest LSB and saturated
+// to [raw_min .. raw_max], so that 1.0 (not representable) becomes the largest value. NaN becomes 0.
+static int32_t double_to_fract(double d, double lsb, double raw_min, double raw_max)
 {
-    // 4.6566128731e-10f  ==  1 / 2^31  ==  1 / 2147483648.0f
-    return (float)v * 4.6566128731e-10f;
+    if (isnan(d) != 0)
+    {
+        return 0;
+    }
+    double raw = round(d / lsb);
+    if (raw > raw_max)
+    {
+        raw = raw_max;
+    }
+    if (raw < raw_min)
+    {
+        raw = raw_min;
+    }
+    return (int32_t)raw;
 }
 
-float fract16_to_float(int v)
+static int32_t double_to_fract32(double d)
 {
-    // 3.0517578125e-05f  ==  1 / 2^15  ==  1 / 32768.0f
-    return (float)v * 3.0517578125e-05f;
+    return double_to_fract(d, FRACT32_LSB, (double)INT32_MIN, (double)INT32_MAX);
+}
+
+static int32_t double_to_fract16(double d)
+{
+    return double_to_fract(d, FRACT16_LSB, (double)INT16_MIN, (double)INT16_MAX);
 }
 
 int32_t float_to_fract32(float f)
 {
-    if (f >= 1.0f) f = 0.999999999f;
-    if (f < -1.0f) f = -1.0f;
-    return (int32_t)(f * 2147483648.0f); // 2^31
+    return double_to_fract32((double)f);
 }
 
 int16_t float_to_fract16(float f)
 {
-    if (f >= 1.0f) f = 0.999969482f;
-    if (f < -1.0f) f = -1.0f;
-
-    int32_t raw = (int32_t)roundf(f * 32768.0f); // 2^15
-
-    if (raw > 32767) raw = 32767;
-    if (raw < -32768) raw = -32768;
-
-    return raw;
+    return (int16_t)double_to_fract16((double)f);
 }
 
-// Helper: check integer range and step
-enum awemgr_rc check_int_range(int64_t val, awc_ctl_t *ctl_p, unsigned int index)
+
+/* ****************************************************************************
+ * QUANTIZATION AND RANGE CHECK OF CONTROL VALUES (mgr.api.range_check.mode)
+ * ***************************************************************************/
+
+// A value closer than the tolerance (in steps) to a grid point is treated as being on it, a value
+// closer than the tolerance to the middle between two grid points as being exactly in the middle.
+// The tolerance covers the representation error of the type, at least QUANTIZE_MIN_TOLERANCE_STEPS;
+// it is limited so that rounding stays meaningful for steps close to the resolution of the type.
+#define QUANTIZE_MIN_TOLERANCE_STEPS 1e-6
+#define QUANTIZE_MAX_TOLERANCE_STEPS 0.25
+
+// Representation error of a value of the given type: one LSB for fixed-point, else that of float32
+static double type_resolution(double val, awc_ctl_type_t type)
 {
-    int64_t min  = (int64_t)ctl_p->range.min;
-    int64_t max  = (int64_t)ctl_p->range.max;
+    double resolution;
+    switch (type)
+    {
+        case AWC_CTL_FRACT32:
+            resolution = FRACT32_LSB;
+            break;
+        case AWC_CTL_FRACT16:
+            resolution = FRACT16_LSB;
+            break;
+        default:
+            resolution = fabs(val) * (double)FLT_EPSILON;
+            break;
+    }
+    return resolution;
+}
+
+static double quantize_tolerance_steps(double val, double step_abs, awc_ctl_type_t type)
+{
+    double tol = fmax(type_resolution(val, type) / step_abs, QUANTIZE_MIN_TOLERANCE_STEPS);
+    return fmin(tol, QUANTIZE_MAX_TOLERANCE_STEPS);
+}
+
+// Clips a value to [min .. max] and rounds it to the nearest point of the grid min + n * |step|;
+// halfway values go to the higher grid point. A value outside [min .. max] by no more than the
+// representation error of its type (e.g. the FRACT32 value closest to a limit) is kept as given. If max is not on the grid, it takes the place of the
+// first grid point above it, so max itself stays allowed. Returns true if the value has been changed,
+// *clipped_p is set to true if it has been clipped (left unchanged otherwise).
+static bool quantize_double(double *val_p, const awc_ctl_t *ctl_p, unsigned int index, bool *clipped_p)
+{
+    const double val = *val_p;
+    const double min = ctl_p->range.min;
+    const double max = ctl_p->range.max;
+    const double step_abs = fabs(ctl_p->range.step);
+    // the value of the type closest to a limit is off by at most half its resolution there
+    const double res_min = 0.5 * type_resolution(min, ctl_p->type);
+    const double res_max = 0.5 * type_resolution(max, ctl_p->type);
+
+    if (val < (min - res_min))
+    {
+        AWEMGR_API_LOGD("Value %f at index %u is below the allowed range [%f .. %f] for control: %s. Clipped to %f",
+                        val, index, min, max, ctl_p->fullname, min);
+        *val_p = min;
+        *clipped_p = true;
+        return true;
+    }
+    if (val > (max + res_max))
+    {
+        AWEMGR_API_LOGD("Value %f at index %u is above the allowed range [%f .. %f] for control: %s. Clipped to %f",
+                        val, index, min, max, ctl_p->fullname, max);
+        *val_p = max;
+        *clipped_p = true;
+        return true;
+    }
+    if ((val < min) || (val > max) || (step_abs == 0.0))
+    {
+        return false;  // off a limit by the representation error only, or no step: keep the value as given
+    }
+
+    const double n = (val - min) / step_abs;
+    const double tol = quantize_tolerance_steps(val, step_abs, ctl_p->type);
+    if ((fabs(n - round(n)) <= tol) || (fabs(max - val) <= (tol * step_abs)))
+    {
+        return false;  // already on the grid or at max: keep the value as given
+    }
+
+    const double lower = min + (floor(n) * step_abs);
+    double upper = lower + step_abs;
+    if (upper > max)
+    {
+        upper = max;
+    }
+    // halfway (within the tolerance) goes to the higher candidate
+    const double q = ((upper - val) <= ((val - lower) + (tol * step_abs))) ? upper : lower;
+    AWEMGR_API_LOGD("Value %f at index %u rounded to %f (step %f) for control: %s",
+                    val, index, q, step_abs, ctl_p->fullname);
+    *val_p = q;
+    return true;
+}
+
+// Integer counterpart of quantize_double()
+static bool quantize_int(int64_t *val_p, const awc_ctl_t *ctl_p, unsigned int index, bool *clipped_p)
+{
+    const int64_t val = *val_p;
+    const int64_t min = (int64_t)ctl_p->range.min;
+    const int64_t max = (int64_t)ctl_p->range.max;
     int64_t step = (int64_t)ctl_p->range.step;
-
-    if (val < min || val > max)
+    if (step < 0)
     {
-        AWEMGR_API_LOGE("Value %" PRId64 " at index %u is outside allowed range [%" PRId64 " .. %" PRId64 "] for control: %s",
-                        val, index, min, max, ctl_p->fullname);
-        return awemgr_RC_ERR_INVALID_VAL;
+        step = -step;
     }
 
-    if (step != 0 && ((val - min) % step != 0))
+    if (val < min)
     {
-        AWEMGR_API_LOGE("Value %" PRId64 " at index %u is not aligned to step %" PRId64 " for control: %s",
-                        val, index, step, ctl_p->fullname);
-        return awemgr_RC_ERR_INVALID_VAL;
+        AWEMGR_API_LOGD("Value %" PRId64 " at index %u is below the allowed range [%" PRId64 " .. %" PRId64 "] for control: %s. Clipped to %" PRId64,
+                        val, index, min, max, ctl_p->fullname, min);
+        *val_p = min;
+        *clipped_p = true;
+        return true;
+    }
+    if (val > max)
+    {
+        AWEMGR_API_LOGD("Value %" PRId64 " at index %u is above the allowed range [%" PRId64 " .. %" PRId64 "] for control: %s. Clipped to %" PRId64,
+                        val, index, min, max, ctl_p->fullname, max);
+        *val_p = max;
+        *clipped_p = true;
+        return true;
+    }
+    if (step == 0)
+    {
+        return false;
     }
 
-    return awemgr_RC_OK;
+    const int64_t rem = (val - min) % step;  // val >= min here, so rem >= 0
+    const int64_t lower = val - rem;
+    int64_t upper = lower + step;
+    if (upper > max)
+    {
+        upper = max;  // max takes the place of the first grid point above it
+    }
+    // halfway values go to the higher candidate
+    const int64_t q = ((upper - val) <= (val - lower)) ? upper : lower;
+    if (q == val)
+    {
+        return false;  // on the grid or at max: keep the value as given
+    }
+    AWEMGR_API_LOGD("Value %" PRId64 " at index %u rounded to %" PRId64 " (step %" PRId64 ") for control: %s",
+                    val, index, q, step, ctl_p->fullname);
+    *val_p = q;
+    return true;
 }
 
-// Helper: check float range and step
-enum awemgr_rc check_float_range(double val, awc_ctl_t *ctl_p, unsigned int index)
+// The value of a word holding a float and vice versa. A union rather than memcpy: memcpy between
+// float and uint32_t objects would mix incompatible types (MISRA rule 21.15)
+typedef union
 {
-    double min  = ctl_p->range.min;
-    double max  = ctl_p->range.max;
-    double step = ctl_p->range.step;
+    uint32_t word;
+    float f;
+} word_float_t;
 
-    if (val < min || val > max)
-    {
-        AWEMGR_API_LOGE("Value %f at index %u is outside allowed range [%f .. %f] for control: %s",
-                        val, index, min, max, ctl_p->fullname);
-        return awemgr_RC_ERR_INVALID_VAL;
-    }
-
-    if (step != 0.0)
-    {
-        double step_abs = fabs(step);
-        double rel = val - min;
-        double rem = fmod(rel, step);
-
-        if (rem < 0) rem += step_abs;
-
-        double eps = step_abs * 1e-6;
-        switch (ctl_p->type) {
-            case AWC_CTL_FRACT16:
-                eps = fmax(1.0 / 32768.0, step_abs * 1e-5); // covers rounding error for Q1.15
-                break;
-            case AWC_CTL_FRACT32:
-                eps = fmax(1.0 / 2147483648.0, step_abs * 1e-6); // covers rounding error for Q1.31
-                break;
-            default:
-                break;
-        }
-
-        if (rem > eps && fabs(rem - step_abs) > eps)
-        {
-            AWEMGR_API_LOGE("Value %f at index %u is not aligned to step %f for control: %s",
-                            val, index, step, ctl_p->fullname);
-            return awemgr_RC_ERR_INVALID_VAL;
-        }
-    }
-
-    return awemgr_RC_OK;
+static float word_to_float(uint32_t word)
+{
+    word_float_t u;
+    u.word = word;
+    return u.f;
 }
 
-// --- Helper: Perform range check for a single value ---
-enum awemgr_rc check_value_range(void *data, unsigned int index, awc_ctl_t *ctl_p)
+static uint32_t float_to_word(float f)
 {
+    word_float_t u;
+    u.f = f;
+    return u.word;
+}
+
+bool control_value_is_nan(const uint32_t *data_p, unsigned int index, const awc_ctl_t *ctl_p)
+{
+    return (ctl_p->type == AWC_CTL_FLOAT) && (isnan(word_to_float(data_p[index])) != 0);
+}
+
+// The value of a word holding an int32_t (INT32, BOOL, FRACT32, FRACT16) and vice versa
+static int32_t word_to_int32(uint32_t word)
+{
+    int32_t val;
+    (void) memcpy(&val, &word, sizeof(val));
+    return val;
+}
+
+static uint32_t int32_to_word(int32_t val)
+{
+    uint32_t word;
+    (void) memcpy(&word, &val, sizeof(word));
+    return word;
+}
+
+enum awemgr_rc quantize_value(const uint32_t *in_p, uint32_t *out_p, unsigned int index, const awc_ctl_t *ctl_p,
+                              bool *clipped_p)
+{
+    // start with an exact copy: a value that needs no change is passed on bit by bit
+    *out_p = *in_p;
+
     switch (ctl_p->type)
     {
         case AWC_CTL_BOOL:
         case AWC_CTL_INT32:
+        {
+            int64_t val = (int64_t)word_to_int32(*in_p);  // BOOL stored as int32_t
+            if (quantize_int(&val, ctl_p, index, clipped_p))
+            {
+                *out_p = int32_to_word((int32_t)val);
+            }
+            break;
+        }
+
         case AWC_CTL_UINT32:
         {
-            int64_t val = (ctl_p->type == AWC_CTL_UINT32) ?
-                          (int64_t)((uint32_t*)data)[index] :
-                          (int64_t)((int32_t*)data)[index]; // BOOL stored as int32_t
-            return check_int_range(val, ctl_p, index);
+            int64_t val = (int64_t)*in_p;
+            if (quantize_int(&val, ctl_p, index, clipped_p))
+            {
+                *out_p = (uint32_t)val;
+            }
+            break;
         }
 
         case AWC_CTL_FLOAT:
         {
-            double val = (double)((float*)data)[index];
-            return check_float_range(val, ctl_p, index);
+            const float f = word_to_float(*in_p);
+            if (isnan(f) != 0)
+            {
+                AWEMGR_API_LOGE("Value at index %u is not a number for control: %s", index, ctl_p->fullname);
+                return awemgr_RC_ERR_INVALID_VAL;
+            }
+            double val = (double)f;
+            if (quantize_double(&val, ctl_p, index, clipped_p))
+            {
+                *out_p = float_to_word((float)val);
+            }
+            break;
         }
 
         case AWC_CTL_FRACT32:
         {
-            int raw_val = ((int32_t*)data)[index];
-            double val = (double)fract32_to_float(raw_val);
-            return check_float_range(val, ctl_p, index);
+            double val = (double)word_to_int32(*in_p) * FRACT32_LSB;
+            if (quantize_double(&val, ctl_p, index, clipped_p))
+            {
+                *out_p = int32_to_word(double_to_fract32(val));
+            }
+            break;
         }
 
         case AWC_CTL_FRACT16:
         {
-            int raw_val = ((int32_t*)data)[index];
-            double val = (double)fract16_to_float(raw_val);
-            return check_float_range(val, ctl_p, index);
+            double val = (double)word_to_int32(*in_p) * FRACT16_LSB;  // FRACT16 stored as int32_t
+            if (quantize_double(&val, ctl_p, index, clipped_p))
+            {
+                *out_p = int32_to_word(double_to_fract16(val));
+            }
+            break;
         }
 
         case AWC_CTL_ENUM:
         default:
-            return awemgr_RC_OK; // No range check
+            break;  // no range information
     }
+    return awemgr_RC_OK;
+}
+
+enum awemgr_rc check_value_range(const uint32_t *data_p, unsigned int index, const awc_ctl_t *ctl_p)
+{
+    // a value matches the range information if quantizing leaves it unchanged; this applies the same
+    // tolerances as the default mode and rejects a NaN
+    uint32_t out = 0U;
+    bool clipped = false;
+    if ((quantize_value(&data_p[index], &out, index, ctl_p, &clipped) != awemgr_RC_OK) || (out != data_p[index]))
+    {
+        AWEMGR_API_LOGE("Value at index %u does not match the range information [%f .. %f], step %f for control: %s",
+                        index, ctl_p->range.min, ctl_p->range.max, ctl_p->range.step, ctl_p->fullname);
+        return awemgr_RC_ERR_INVALID_VAL;
+    }
+    return awemgr_RC_OK;
 }

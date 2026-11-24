@@ -258,16 +258,20 @@ static inline int parse_int32_as_double(const char *token, double *out)
     return E_AWC_SUCCESS;
 }
 
+// parsed with double precision: a float step such as 0.1 is off by ~1.5e-9, which adds up over the
+// grid min + n * step used for quantizing (e.g. 900 steps from -90 to 0)
 static inline int parse_float_as_double(const char *token, double *out)
 {
     char *endptr = NULL;
     errno = 0;
-    float val = strtof(token, &endptr);
+    double val = strtod(token, &endptr);
 
-    if (errno != 0 || *endptr != '\0')
+    if ((errno != 0) || (*endptr != '\0'))
+    {
         return E_AWC_ERROR;
+    }
 
-    *out = (double)val;
+    *out = val;
     return E_AWC_SUCCESS;
 }
 

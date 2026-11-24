@@ -37,8 +37,8 @@ enum awemgr_rc awemgr_reset_state_all(struct awemgr_data* mgr_p)
     AWEMGR_FAIL_ON_HANDLE_NULL(mgr_p);
 
     unsigned int  nr_awe_instances = 0;
-    unsigned int* instance_numbers = NULL;
-    enum awemgr_rc rc = get_awe_instance_ids(mgr_p, &nr_awe_instances, &instance_numbers);
+    unsigned int  instance_numbers[MAX_AWEMGR_INSTANCES] = { 0 };
+    enum awemgr_rc rc = get_awe_instance_ids(mgr_p, &nr_awe_instances, instance_numbers);
     if (rc != awemgr_RC_OK)
         return rc;
 

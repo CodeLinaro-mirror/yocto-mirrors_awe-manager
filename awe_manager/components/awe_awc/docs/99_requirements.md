@@ -69,6 +69,13 @@ These are the requirements specific to the AWC handling component.
   needs: utest
   description: |
     Application specific Toplevel data can be queried via awe_awc public API's.
+
+- id: dsn~AWEMGR.AWC.RangeDoublePrecision~1
+  needs: utest
+  description: |
+    The range information (default, min, max, step) of float controls shall be read from the
+    AWC file with double precision, so that values derived from it (e.g. the step grid
+    min + n * step) don't accumulate the representation error of float.
 ```
 
 In the future, also these items could be activated:

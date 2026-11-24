@@ -169,6 +169,6 @@ retry or reconnect on a communication error; the recovery policy is left to the 
 | `awemgr_RC_ERR` | -1 | Generic error, e.g. an invalid argument or a malformed response |
 | `awemgr_RC_COMM_TIMEOUT` | -2 | No response from AWECore within `mgr.comm.timeoutms` |
 | `awemgr_RC_AWECORE_ERROR` | -3 | AWECore returned an error; see [`awemgr_get_awe_error()`](/AweMgrHdrDocs/awe__manager_8h/#function-awemgr_get_awe_error) |
-| `awemgr_RC_ERR_INVALID_VAL` | -4 | A value for `awemgr_control_write()` is outside the allowed range |
+| `awemgr_RC_ERR_INVALID_VAL` | -4 | A value for `awemgr_control_write()` is not a number (NaN), or does not match the range information when `mgr.api.range_check.mode` is `strict` |
 | `awemgr_RC_ERR_DESIGN_NOTFOUND` | -5 | The design name is not found in the AWC |
 | `awemgr_RC_COMM_FAIL` | -6 | The communication with AWECore failed: connection not available or lost, send or receive error |

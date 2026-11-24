@@ -98,6 +98,7 @@ extern "C" {
  * | `mgr.event.trace.state` | Enable or disable tracing of event messages | `false` | `true`, `false`, `1`, `0` |
  * | `mgr.event.trace.file` | When tracing is enabled write (binary) event trace data to this file | `~` | `~` for no file, path otherwise |
  * | `mgr.api.range_check` | Controls whether a range checking of values shall be done | `true` | `true`, `false`, `1`, `0` |
+ * | `mgr.api.range_check.mode` | How awemgr_control_write() handles a value not matching the range information: `quantize` clips it to [min .. max] and rounds it to the nearest step, `strict` rejects the write with awemgr_RC_ERR_INVALID_VAL | `quantize` | `quantize`, `strict` |
  *
  *
  * @subsection awecfg_logging AWE Manager Logging Configuration
@@ -128,6 +129,7 @@ extern "C" {
 #define CFG_OSAL_LOGLEVEL               "mgr.osal.log.level"
 #define CFG_CFG_LOGLEVEL                "mgr.cfg.log.level"
 #define CFG_MGR_RANGECHECK_ENABLED      "mgr.api.range_check"
+#define CFG_MGR_RANGECHECK_MODE         "mgr.api.range_check.mode"
 
 
 // AWE Manager logging levels strings
@@ -137,6 +139,8 @@ extern "C" {
 #define LOG_LEVEL_DEBUG                 "debug"
 #define CFG_VAL_TRUE                    "true"
 #define CFG_VAL_FALSE                   "false"
+#define CFG_VAL_RANGECHECK_QUANTIZE     "quantize"
+#define CFG_VAL_RANGECHECK_STRICT       "strict"
 
 
 /**
@@ -161,8 +165,9 @@ enum awemgr_rc {
     awemgr_RC_COMM_FAIL = -6,       /**< the communication with AWECore failed (connection not
                                          available or lost, send or receive error) */
     awemgr_RC_ERR_DESIGN_NOTFOUND = -5, /**< the design was not found in the AWC; use this error code to check for existence of a design name */
-    awemgr_RC_ERR_INVALID_VAL = -4, /**< a value for awemgr_control_write() was outside the
-                                         allowed range */
+    awemgr_RC_ERR_INVALID_VAL = -4, /**< a value for awemgr_control_write() is not a number (NaN),
+                                         or - with mgr.api.range_check.mode = strict - does not
+                                         match the range information */
     awemgr_RC_AWECORE_ERROR = -3,   /**< AWECore has returned an error */
     awemgr_RC_COMM_TIMEOUT = -2,    /**< this error code is returned when a timeout occurs while
                                          receiving data from bsp */
@@ -666,7 +671,9 @@ enum awemgr_rc awemgr_send_command(struct awemgr_ctx *ctx_p, int cmdId, unsigned
  * @param mgr_p[in] - Handle of awe manager
  * @param info_buffer[out] - will be updated to contain information structures of all AWE instances
  *
- * @return error code
+ * @return error code; awemgr_RC_ERR (with nr_awe_instances = 0) if AWECore reports an invalid number of instances.
+ *         If querying an instance fails, its error is returned and nr_awe_instances only counts the instances
+ *         filled in before the failure.
  *
  */
 enum awemgr_rc  awemgr_get_target_info(struct awemgr_data* mgr_p, awemgr_targetinfo* info_buffer);
@@ -775,7 +782,7 @@ void awemgr_set_comm_observer(struct awemgr_data *mgr_p, comm_observer_cb_t cb, 
  *
  * @param mgr_p[in] - Handle of awe manager
  *
- * @return error code
+ * @return error code; awemgr_RC_ERR if AWECore reports an invalid number of instances (no instance is reset then)
  */
 enum awemgr_rc awemgr_reset_state_all(struct awemgr_data* mgr_p);
 
@@ -955,6 +962,20 @@ enum awemgr_rc awemgr_get_control_userdata_by_key(struct awemgr_ctx *ctx_p, cons
  * @param data[in] - pointer to data to be written to the control
  * @param data_sz[in] - size/length of the control data to be written; size is in number of words
  *
+ * When range checking is enabled (`mgr.api.range_check`) and the control has range information,
+ * the values are checked against min, max and step before they are written:
+ * - In the default mode `quantize` (`mgr.api.range_check.mode`), a value outside [min .. max] is
+ *   clipped to the limit; one warning per call reports the number of clipped values. A value
+ *   between two steps is rounded silently to
+ *   the nearest point of the grid min + n * |step|; a value exactly halfway goes to the higher grid
+ *   point. If max is not on the grid, max itself is allowed. A float NaN is rejected with
+ *   awemgr_RC_ERR_INVALID_VAL and nothing is written.
+ * - In mode `strict`, any value not matching the range information, and a float NaN, makes the
+ *   call fail with awemgr_RC_ERR_INVALID_VAL and nothing is written. A value matches if the mode
+ *   `quantize` would write it unchanged, so the same tolerances apply and max is allowed.
+ *
+ * The values in `data` are never modified; the clipped and rounded values are only sent to AWECore.
+ *
  * @return error code
  */
 enum awemgr_rc  awemgr_control_write(struct awemgr_ctx *ctx_p, const char *control_name, unsigned int offset, void *data, unsigned int data_sz);
@@ -967,7 +988,7 @@ enum awemgr_rc  awemgr_control_write(struct awemgr_ctx *ctx_p, const char *contr
  * @param control_name[in] - name of the control item
  * @param response_buffer[in] - pointer to where the response data from AWE module is written
  * @param response_buffer_size[in] - size of the response_buffer (in number of words)
- * @param response_buffer_filled[out] - will be updated to contain number of words written into `response_buffer`
+ * @param response_buffer_filled[out] - will be updated to contain number of words written into `response_buffer`; 0 on error
  * @param type_p[out] - ptr to a variable that will receive the information which data type has been retrieved
  *
  * @return error code
@@ -988,7 +1009,7 @@ enum awemgr_rc  awemgr_control_read(struct awemgr_ctx *ctx_p, const char *contro
  * @param control_name[in] - name of the control item
  * @param response_buffer[in] - pointer to where the response data from AWE module is written
  * @param response_buffer_size[in] - size of the response_buffer (in number of words)
- * @param response_buffer_filled[out] - will be updated to contain number of words written into `response_buffer`
+ * @param response_buffer_filled[out] - will be updated to contain number of words written into `response_buffer`; 0 on error
  * @param type_p[out] - ptr to a variable that will receive the information which data type has been retrieved
  *
  * @return error code

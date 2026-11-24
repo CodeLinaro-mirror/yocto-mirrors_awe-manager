@@ -70,6 +70,13 @@ These are the requirements specific to the CMD handling component.
   description: |
     Component should encapsulate "first level" error checking.
 
+- id: dsn~AWEMGR.AWECMD.GetCoresResponseValidation~1
+  needs: utest
+  description: |
+    A PFID_GetCores2 response shall be rejected with an error, and no data copied out,
+    when the number of instances it announces exceeds the instance ids contained in the
+    received packet. A negative value shall still be reported as AWE-Core error.
+
 - id: dsn~AWEMGR.AWECMD.ResetState~1
   needs: utest
   description: |

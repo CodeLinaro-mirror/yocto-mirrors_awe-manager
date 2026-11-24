@@ -71,7 +71,8 @@ static int awemgr_register_configs(awe_config *cfg_p)
         {CFG_OSAL_LOGLEVEL, LOG_LEVEL_INFO, "OSAL log level options (error/warning/info/debug)", LogLevelCb, (void*)(intptr_t)AWEMGR_LOG_OSAL},
         {CFG_CFG_LOGLEVEL, LOG_LEVEL_INFO, "CONFIG log level options (error/warning/info/debug)", LogLevelCb, (void*)(intptr_t)AWEMGR_LOG_CONFIG},
 
-        {CFG_MGR_RANGECHECK_ENABLED, CFG_VAL_TRUE, "API range check enabled (on/off)", NULL, NULL}
+        {CFG_MGR_RANGECHECK_ENABLED, CFG_VAL_TRUE, "API range check enabled (on/off)", NULL, NULL},
+        {CFG_MGR_RANGECHECK_MODE, CFG_VAL_RANGECHECK_QUANTIZE, "API range check mode (quantize/strict)", NULL, NULL}
     };
 
     size_t num_configs = sizeof(component_configs) / sizeof(component_configs[0]);

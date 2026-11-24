@@ -75,6 +75,50 @@ static void RangeCheckCb(const char* key, const char* value, const char* descrip
     }
 }
 
+// Callback for the range check mode configuration
+static void RangeCheckModeCb(const char* key, const char* value, const char* description, void* context)
+{
+    struct awemgr_data *mgr_p = (struct awemgr_data *)context;
+    if ((mgr_p != NULL) && (value != NULL))
+    {
+        mgr_p->range_check_strict = (strcmp(value, CFG_VAL_RANGECHECK_STRICT) == 0);
+        if (!mgr_p->range_check_strict && (strcmp(value, CFG_VAL_RANGECHECK_QUANTIZE) != 0))
+        {
+            AWEMGR_API_LOGW("Unknown value '%s' for %s, using '%s'", value, key, CFG_VAL_RANGECHECK_QUANTIZE);
+        }
+    }
+}
+
+// Allocates the scratch buffer used by awemgr_control_write(), sized like the tuning request buffer
+static enum awemgr_rc alloc_write_scratch(struct awemgr_data *mgr_p)
+{
+    struct awecmd_st *buf_p = NULL;
+    AWEMGR_FAIL_ON_ACQUIRE_BUFFER(awecomm_get_cmdbuf(mgr_p->comm_2_awe, AWEMGR_CHANNEL_0, &buf_p));
+    unsigned int nr_words = (unsigned int)AWECMD_REQUESTBUFFER_SZ(buf_p);
+    (void) awecomm_release_lock(mgr_p->comm_2_awe);
+
+    mgr_p->write_scratch_p = calloc(nr_words, sizeof(uint32_t));
+    if (mgr_p->write_scratch_p == NULL)
+    {
+        AWEMGR_API_LOGE("Memory allocation failed");
+        return awemgr_RC_ERR;
+    }
+    mgr_p->write_scratch_words = nr_words;
+    return awemgr_RC_OK;
+}
+
+// Removes the config listeners bound to this manager, so that a config outliving it (provided by the
+// application) never calls back into freed memory, and destroys the config if it was created internally
+static void release_config(struct awemgr_data *mgr_p)
+{
+    (void) aweconfig_remove_listener(mgr_p->config, CFG_MGR_RANGECHECK_ENABLED);
+    (void) aweconfig_remove_listener(mgr_p->config, CFG_MGR_RANGECHECK_MODE);
+    if (mgr_p->config_internally_allocated)
+    {
+        (void) aweconfig_destroy(&mgr_p->config);
+    }
+}
+
 /* ****************************************************************************
  * PUBLIC FUNCTIONS - VERSION
  * ***************************************************************************/
@@ -128,7 +172,8 @@ enum awemgr_rc awemgr_init(awe_config** cfg_pp, struct awemgr_data **mgr_pp)
         mgr_p->config_internally_allocated = false;
     }
 
-    if (aweconfig_add_listener(mgr_p->config, CFG_MGR_RANGECHECK_ENABLED, RangeCheckCb, mgr_p) != AWECFG_RC_OK)
+    if ((aweconfig_add_listener(mgr_p->config, CFG_MGR_RANGECHECK_ENABLED, RangeCheckCb, mgr_p) != AWECFG_RC_OK) ||
+        (aweconfig_add_listener(mgr_p->config, CFG_MGR_RANGECHECK_MODE, RangeCheckModeCb, mgr_p) != AWECFG_RC_OK))
     {
         // note: we should NEVER be here, as we ensured via code review here that
         // config and callback pointer are valid
@@ -147,6 +192,7 @@ enum awemgr_rc awemgr_init(awe_config** cfg_pp, struct awemgr_data **mgr_pp)
     AWEMGR_API_LOGD("COMM Log configuration: %s", aweconfig_get(mgr_p->config, CFG_COMM_LOGLEVEL, NULL));
     AWEMGR_API_LOGD("CFG Log configuration: %s", aweconfig_get(mgr_p->config, CFG_CFG_LOGLEVEL, NULL));
     AWEMGR_API_LOGD("MGR RangeCheck Enabled: %s", aweconfig_get(mgr_p->config, CFG_MGR_RANGECHECK_ENABLED, NULL));
+    AWEMGR_API_LOGD("MGR RangeCheck Mode: %s", aweconfig_get(mgr_p->config, CFG_MGR_RANGECHECK_MODE, NULL));
 
     // initialize the communication to AWE HostTask (ADSP)
     int comm_rc = awecomm_init(mgr_p->config, mgrevent_dispatcher, mgr_p, &mgr_p->comm_2_awe);
@@ -154,10 +200,15 @@ enum awemgr_rc awemgr_init(awe_config** cfg_pp, struct awemgr_data **mgr_pp)
     {
         AWEMGR_API_LOGE("comm init failed");
 
-        if(mgr_p->config_internally_allocated)
-        {
-            aweconfig_destroy(&mgr_p->config);
-        }
+        release_config(mgr_p);
+        free(mgr_p); // free memory before returning
+        return awemgr_RC_ERR;
+    }
+
+    if (alloc_write_scratch(mgr_p) != awemgr_RC_OK)
+    {
+        awecomm_exit(&mgr_p->comm_2_awe);
+        release_config(mgr_p);
         free(mgr_p); // free memory before returning
         return awemgr_RC_ERR;
     }
@@ -189,14 +240,12 @@ enum awemgr_rc awemgr_exit(struct awemgr_data **mgr_pp)
     }
 
     awecomm_exit(&mgr_p->comm_2_awe);
+    free(mgr_p->write_scratch_p);
     if(mgr_p->event_data != NULL)
     {
         aweevent_exit(&mgr_p->event_data);
     }
-    if(mgr_p->config_internally_allocated)
-    {
-        aweconfig_destroy(&mgr_p->config);
-    }
+    release_config(mgr_p);
     free(mgr_p);
     *mgr_pp = NULL;
 

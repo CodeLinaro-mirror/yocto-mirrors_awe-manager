@@ -5,6 +5,9 @@
 #include "Errors.h"
 
 #include <unordered_map>
+#include <string>
+#include <thread>
+#include <vector>
 
 static const char* awc_file = TEST_DATA_DIR "/designs/set_get/target_files/awc_index.txt";
 
@@ -379,6 +382,218 @@ TEST_F(AweMgrMinimalTestFixture, CommFailErrorCode)
 	// an invalid argument is not a communication failure
 	EXPECT_EQ(awemgr_get_target_info(mgr_p, NULL), awemgr_RC_ERR);
 	EXPECT_EQ(awemgr_transact(NULL, request, 2, response, 8), awemgr_RC_ERR);
+
+	ASSERT_EQ(awemgr_exit(&mgr_p), awemgr_RC_OK);
+}
+
+/**
+```yaml
+- id: itest~AWEMGR.ConfigListenerRelease~1
+  covers: req~AWEMGR.ConfigListenerRelease~1
+  description: |
+    Changes the configuration items the manager listens to on an application provided
+    config after awemgr_exit(). The manager must not be called back anymore; a call into
+    the freed manager is reported by valgrind or a sanitizer as invalid memory access.
+```
+*/
+TEST_F(AweMgrMinimalTestFixture, ConfigListenerRelease)
+{
+	struct awemgr_data *mgr_p = NULL;
+
+	// nobody listens on this port: init succeeds without an AWE server
+	awemgr_config_set(cfg_p, "mgr.comm.socket.ip", "127.0.0.1");
+	awemgr_config_set(cfg_p, "mgr.comm.socket.port", "15099");
+	ASSERT_EQ(awemgr_init(&cfg_p, &mgr_p), awemgr_RC_OK);
+	ASSERT_EQ(awemgr_exit(&mgr_p), awemgr_RC_OK);
+
+	// the config outlives the manager
+	EXPECT_EQ(awemgr_config_set(cfg_p, CFG_MGR_RANGECHECK_MODE, CFG_VAL_RANGECHECK_STRICT), awemgr_RC_OK);
+	EXPECT_EQ(awemgr_config_set(cfg_p, CFG_MGR_RANGECHECK_ENABLED, CFG_VAL_FALSE), awemgr_RC_OK);
+}
+
+/* Minimal stand-in for AWECore: accepts one connection and answers each received
+ * request with the next scripted response packet, then closes the connection.
+ * Uses the awe_osal socket layer to stay platform agnostic. */
+class ScriptedAweServer
+{
+public:
+	ScriptedAweServer(int port, std::vector<std::vector<UINT32>> responses)
+		: m_responses(std::move(responses))
+	{
+		if (si_listen(port, &m_listen_fd) == 0)
+		{
+			m_port = port;
+			m_thread = std::thread(&ScriptedAweServer::serve, this);
+		}
+		else
+		{
+			m_listen_fd = SI_RC_ERROR;
+		}
+	}
+
+	~ScriptedAweServer()
+	{
+		if (m_listen_fd != SI_RC_ERROR)
+		{
+			(void)si_close_server(m_listen_fd);  // unblocks accept() if no client ever connected
+		}
+		if (m_thread.joinable())
+		{
+			m_thread.join();
+		}
+	}
+
+	int port() const { return m_port; }
+
+private:
+	void serve()
+	{
+		int fd = si_accept(m_listen_fd);
+		if (fd == SI_RC_ERROR)
+		{
+			return;
+		}
+		(void)si_set_timeout(fd, 5000);  // do not block the test forever if the client stops sending
+		UINT32 request[256];
+		for (const auto &response : m_responses)
+		{
+			if (si_readbuf(fd, request, (int)sizeof(request), 0) <= 0)
+			{
+				break;
+			}
+			(void)si_write(fd, (void *)response.data(), (int)(response.size() * sizeof(UINT32)));
+		}
+		(void)si_close_connection(fd);
+	}
+
+	std::vector<std::vector<UINT32>> m_responses;
+	int m_listen_fd = SI_RC_ERROR;
+	int m_port = 0;
+	std::thread m_thread;
+};
+
+/**
+```yaml
+- id: itest~AWEMGR.ControlReadResponseValidation~1
+  covers: req~AWEMGR.ControlReadResponseValidation~1
+  description: |
+    Checks with a scripted AWECore stand-in that a control read copies at most the
+    requested number of words into the caller's buffer when AWECore answers with more
+    data, and that an answer with fewer words than requested is reported as
+    awemgr_RC_ERR with no data reported to the caller.
+```
+*/
+TEST_F(AweMgrMinimalTestFixture, ControlReadResponseValidation)
+{
+	const UINT32 untouched = 0xDEADBEEFu;
+	// response packet: [length << 16, error code, payload..., CRC]; CRC is not checked
+	std::vector<std::vector<UINT32>> responses = {
+		{ (7u << 16), 0u, 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u, 0u },  // 4 words for 1 requested
+		{ (3u << 16), 0u, 0u },                                                      // 0 words for 1 requested
+	};
+	ScriptedAweServer server(15098, responses);  // fixed port, distinct from the AWE server (15002) and the comm-fail test (15099)
+	ASSERT_NE(server.port(), 0);
+
+	struct awemgr_data *mgr_p = NULL;
+	std::string port = std::to_string(server.port());
+	awemgr_config_set(cfg_p, "mgr.comm.socket.ip", "127.0.0.1");
+	awemgr_config_set(cfg_p, "mgr.comm.socket.port", port.c_str());
+	ASSERT_EQ(awemgr_init(&cfg_p, &mgr_p), awemgr_RC_OK);
+	ASSERT_EQ(awemgr_load_awc(mgr_p, TEST_DATA_DIR "/designs/minimal/target_files/awc_index.txt", 0), awemgr_RC_OK);
+	struct awemgr_ctx *ctx_p = awemgr_get_awc_context(mgr_p, 0);
+	ASSERT_TRUE(ctx_p != NULL);
+
+	// oversized response: only the requested word is copied, the rest of the buffer stays untouched
+	UINT32 buffer[4] = { untouched, untouched, untouched, untouched };
+	unsigned int filled = 99;
+	awemgr_vartype type = AWEMGR_VARTYPE_FLOAT;
+	EXPECT_EQ(awemgr_control_read_partial(ctx_p, "Scaler1.gain", 0, 1, buffer, 4, &filled, &type), awemgr_RC_OK);
+	EXPECT_EQ(filled, 1u);
+	EXPECT_EQ(buffer[0], 0x11111111u);
+	EXPECT_EQ(buffer[1], untouched);
+	EXPECT_EQ(buffer[2], untouched);
+	EXPECT_EQ(buffer[3], untouched);
+
+	// short response: reported as error, no data reported
+	filled = 99;
+	EXPECT_EQ(awemgr_control_read_partial(ctx_p, "Scaler1.gain", 0, 1, buffer, 4, &filled, &type), awemgr_RC_ERR);
+	EXPECT_EQ(filled, 0u);
+
+	ASSERT_EQ(awemgr_exit(&mgr_p), awemgr_RC_OK);
+}
+
+/**
+```yaml
+- id: itest~AWEMGR.InstanceCountValidation~1
+  covers: req~AWEMGR.InstanceCountValidation~1
+  description: |
+    Checks with a scripted AWECore stand-in that awemgr_reset_state_all() and
+    awemgr_get_target_info() report awemgr_RC_ERR, without sending further commands,
+    when the instance query answers with a count that does not fit into the packet
+    or exceeds MAX_AWEMGR_INSTANCES.
+```
+*/
+TEST_F(AweMgrMinimalTestFixture, InstanceCountValidation)
+{
+	// PFID_GetCores2 response packet: [length << 16, nr of instances, instance ids..., CRC]; CRC is not checked
+	std::vector<UINT32> too_many(MAX_AWEMGR_INSTANCES + 4u, 0u);  // consistent packet, one instance too many
+	too_many[0] = (UINT32)too_many.size() << 16;
+	too_many[1] = MAX_AWEMGR_INSTANCES + 1u;
+	std::vector<std::vector<UINT32>> responses = {
+		{ (5u << 16), 0x2E2A2B2Cu, 0u, 0u, 0u },  // garbage count (~774 million), packet holds 2 ids
+		too_many,
+		{ (5u << 16), 0x2E2A2B2Cu, 0u, 0u, 0u },  // garbage count for target info
+	};
+	ScriptedAweServer server(15098, responses);
+	ASSERT_NE(server.port(), 0);
+
+	struct awemgr_data *mgr_p = NULL;
+	std::string port = std::to_string(server.port());
+	awemgr_config_set(cfg_p, "mgr.comm.socket.ip", "127.0.0.1");
+	awemgr_config_set(cfg_p, "mgr.comm.socket.port", port.c_str());
+	ASSERT_EQ(awemgr_init(&cfg_p, &mgr_p), awemgr_RC_OK);
+
+	// each call consumes exactly one response; a further request would get no answer and fail differently
+	EXPECT_EQ(awemgr_reset_state_all(mgr_p), awemgr_RC_ERR);
+	EXPECT_EQ(awemgr_reset_state_all(mgr_p), awemgr_RC_ERR);
+
+	awemgr_targetinfo info;
+	info.nr_awe_instances = 99u;
+	EXPECT_EQ(awemgr_get_target_info(mgr_p, &info), awemgr_RC_ERR);
+	EXPECT_EQ(info.nr_awe_instances, 0u);
+
+	ASSERT_EQ(awemgr_exit(&mgr_p), awemgr_RC_OK);
+}
+
+/**
+```yaml
+- id: itest~AWEMGR.TargetInfoErrorPropagation~1
+  covers: req~AWEMGR.TargetInfoErrorPropagation~1
+  description: |
+    Checks with a scripted AWECore stand-in that awemgr_get_target_info() returns the
+    error of a failing per-instance query and reports no incomplete instance entries.
+```
+*/
+TEST_F(AweMgrMinimalTestFixture, TargetInfoErrorPropagation)
+{
+	// response packet: [length << 16, error code or data..., CRC]; CRC is not checked
+	std::vector<std::vector<UINT32>> responses = {
+		{ (4u << 16), 1u, 0u, 0u },          // PFID_GetCores2: 1 instance, id 0
+		{ (3u << 16), 0xFFFFFFFFu, 0u },     // target info query: AWE-Core error (-1)
+	};
+	ScriptedAweServer server(15098, responses);
+	ASSERT_NE(server.port(), 0);
+
+	struct awemgr_data *mgr_p = NULL;
+	std::string port = std::to_string(server.port());
+	awemgr_config_set(cfg_p, "mgr.comm.socket.ip", "127.0.0.1");
+	awemgr_config_set(cfg_p, "mgr.comm.socket.port", port.c_str());
+	ASSERT_EQ(awemgr_init(&cfg_p, &mgr_p), awemgr_RC_OK);
+
+	awemgr_targetinfo info;
+	info.nr_awe_instances = 99u;
+	EXPECT_EQ(awemgr_get_target_info(mgr_p, &info), awemgr_RC_AWECORE_ERROR);
+	EXPECT_EQ(info.nr_awe_instances, 0u);
 
 	ASSERT_EQ(awemgr_exit(&mgr_p), awemgr_RC_OK);
 }

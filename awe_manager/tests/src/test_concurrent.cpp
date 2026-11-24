@@ -160,3 +160,60 @@ TEST_F(AweMgrTestFixture, ConcurrentTransactAndApiCall)
     EXPECT_EQ(api_errors.load(), 0)
         << "awemgr_get_target_info returned errors during concurrent execution";
 }
+
+/**
+```yaml
+- id: itest~AWEMGR.ConcurrentInstanceQueries~1
+  covers: req~AWEMGR.InstanceCountValidation~1
+  description: |
+    Runs awemgr_reset_state_all() and awemgr_get_target_info() concurrently, both
+    querying the AWE instance list, and checks that every call succeeds and reports
+    the same instances as a reference query.
+```
+*/
+TEST_F(AweMgrTestFixture, ConcurrentInstanceQueries)
+{
+    static const int ITERATIONS = 500;
+
+    std::atomic<int> reset_errors{0};
+    std::atomic<int> info_errors{0};
+
+    aweconfig_set(cfg_p, "mgr.comm.timeoutms", "2000");
+    aweconfig_set(cfg_p, "mgr.api.log.level", "error");
+    aweconfig_set(cfg_p, "mgr.comm.log.level", "error");
+    aweconfig_set(cfg_p, "mgr.comm.trace.state", "off");
+
+    awemgr_targetinfo reference{};
+    ASSERT_EQ(awemgr_get_target_info(m_mgr_p, &reference), awemgr_RC_OK);
+    ASSERT_GT(reference.nr_awe_instances, 0u);
+
+    std::thread reset_thread([&]() {
+        for (int i = 0; i < ITERATIONS; ++i)
+        {
+            if (awemgr_reset_state_all(m_mgr_p) != awemgr_RC_OK)
+            {
+                ++reset_errors;
+            }
+        }
+    });
+
+    for (int i = 0; i < ITERATIONS; ++i)
+    {
+        awemgr_targetinfo info{};
+        bool same = (awemgr_get_target_info(m_mgr_p, &info) == awemgr_RC_OK) &&
+                    (info.nr_awe_instances == reference.nr_awe_instances);
+        for (unsigned int idx = 0; same && (idx < info.nr_awe_instances); idx++)
+        {
+            same = (info.instance[idx].instance_id == reference.instance[idx].instance_id);
+        }
+        if (!same)
+        {
+            ++info_errors;
+        }
+    }
+
+    reset_thread.join();
+
+    EXPECT_EQ(reset_errors.load(), 0) << "awemgr_reset_state_all failed during concurrent execution";
+    EXPECT_EQ(info_errors.load(), 0) << "awemgr_get_target_info failed or differed during concurrent execution";
+}

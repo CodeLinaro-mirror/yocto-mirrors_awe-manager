@@ -821,3 +821,29 @@ TEST_F(AWCTestFixture, TopDataAccess)
 	ASSERT_EQ(pData->type, AWC_USRDATA_UINT);
 	ASSERT_EQ(pData->value.u32, 3);
 }
+
+/**
+```yaml
+- id: utest~AWEMGR.AWC.RangeDoublePrecision~1
+  covers: dsn~AWEMGR.AWC.RangeDoublePrecision~1
+  description: |
+    Checks that the range information of a float control is stored with double precision,
+    so that a step of 0.1 is the double 0.1 and not the float 0.1f.
+```
+*/
+TEST_F(AWCTestsWithoutFilesFixture, RangeDoublePrecision)
+{
+	ASSERT_EQ(TestParseLine("_INFO_,nr_mod,1"), E_AWC_SUCCESS);
+	ASSERT_EQ(TestParseLine("_INFO_,nr_ctl,1"), E_AWC_SUCCESS);
+	ASSERT_EQ(TestParseLine("_INFO_,ctl_delimiter,."), E_AWC_SUCCESS);
+	ASSERT_EQ(TestParseLine("_MOD_,Volume,2270400520,1"), E_AWC_SUCCESS);
+	ASSERT_EQ(TestParseLine("_CTL_,Volume.gain,2270400520,1,0,-0.3,-90,0,0.1,float"), E_AWC_SUCCESS);
+
+	auto control = awc_get_control_from_awc(awc, "Volume.gain");
+	ASSERT_TRUE(control != NULL);
+	EXPECT_EQ(control->range.def, -0.3);
+	EXPECT_EQ(control->range.min, -90.0);
+	EXPECT_EQ(control->range.max, 0.0);
+	EXPECT_EQ(control->range.step, 0.1);
+	EXPECT_NE(control->range.step, (double)0.1f);
+}

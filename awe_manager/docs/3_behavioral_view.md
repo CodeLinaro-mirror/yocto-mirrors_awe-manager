@@ -37,7 +37,12 @@ Controlling typically involves reading or writing data from or to specific locat
 
 Size limits defined by system integration will apply, e.g. the maximum size of the payload data to be used on {{name.awe_mgr}}'s API is determined by the maximum size of the message buffer of the {{name.awe_tune_cmd}}. {{name.awe_mgr}} will return an error when those size limitations are violated.
 
-{{name.awe_mgr}} is also able to check if control values used when writing adhere to range information provided in the {{name.awe_sf}}. If they don't match what was specified, an error will be returned.
+{{name.awe_mgr}} also checks control values used when writing against the range information (min, max, step) provided in the {{name.awe_sf}}. How a value that doesn't match is handled depends on the configuration item `mgr.api.range_check.mode`:
+
+- `quantize` (default): a value outside [min .. max] is clipped to the limit; a write with clipped values logs one warning with their number, the single values are logged at debug level. A value between two steps is rounded silently to the nearest point of the grid `min + n * |step|`; a value exactly halfway goes to the higher grid point (e.g. with min=-90, step=0.1: -0.83 becomes -0.8, -0.85 becomes -0.8, -0.87 becomes -0.9). If max is not on the grid, max itself stays allowed. Values given as float are compared with a small tolerance covering their representation error, so a value typed as -0.85 counts as exactly halfway. Likewise, a value off a limit only by the representation error of its type (e.g. the FRACT32 value closest to 0.1) is not clipped. A float NaN is rejected with an error.
+- `strict`: a value that doesn't match, or a float NaN, makes the write fail with an error, and nothing is written. A value matches if `quantize` would write it unchanged, so the same tolerances apply (-45.3 typed as float matches the grid -90 + n * 0.1) and max is allowed even if it is not on the grid.
+
+The application's data is never modified; the clipped and rounded values are only sent to AWECore. Range checking can be switched off completely with `mgr.api.range_check`.
 
 ## Preset Data
 
@@ -58,7 +63,7 @@ Events may either originate in {{name.awe_host}} from specific event modules ins
 
 The event callback structure returned in the callbacks not only contains event specific payload, it also indicates the type and the category of the event. The event type definition is up to the integrator of the system, as well as the event category (see [event structure section](awe_COMM/4_resource_view.md#event-data) in awe_COMM component for more details). {{name.awe_mgr}} does not know about those types, but uses a subscription pattern allowing {{name.controller}} to have dedicated callbacks per event category - instead of maintaining a big switch/case statement.
 
-It is required to constantly observe incoming events. The reading of the next event is done by {{name.awe_mgr}} inside the `awemgr_process_next_event()` method (see [API](code.md#interface-files)). The [event sequence](awe_COMM/3_behavioral_view.md#event-data) in awe_COMM component shows the underlying communication pattern behind this call.
+It is required to constantly observe incoming events. The reading of the next event is done by {{name.awe_mgr}} inside the `awemgr_process_next_event()` method (see [events API](code.md#events)). The [event sequence](awe_COMM/3_behavioral_view.md#event-data) in awe_COMM component shows the underlying communication pattern behind this call.
 
  Reading events typically is done in a separate reader thread. As an OS and platform agnostic library, {{name.awe_mgr}} does explicitly try to avoid creating any internal threading components as those would require platform specific configuration (priorities, names, ...) and there is no proper configuration concept (configuration API) available before this architecture can be investigated further. On the positive side, the subscription and "dispatch" pattern provided here leaves the full power over the threading in the hands of {{name.controller}}.
 

@@ -97,7 +97,7 @@ TEST_F(AweMgrTestFixtureSetGetAWC, UnloadDesign_Fail) {
 	struct awemgr_ctx *awectx_p = awemgr_get_awc_context(m_mgr_p, 0);
 	ASSERT_TRUE(awectx_p != NULL);
 	EXPECT_EQ(awemgr_unload_design(NULL, NULL), awemgr_RC_ERR);
-	EXPECT_EQ(awemgr_unload_design(awectx_p, "Main"), awemgr_RC_OK); // No design is loaded, return OK
+	EXPECT_EQ(awemgr_unload_design(awectx_p, "Main"), awemgr_RC_OK); // not loaded, but known in the AWC: Destroy is still sent and AWECore accepts it
 	EXPECT_EQ(awemgr_unload_design(awectx_p, ""), awemgr_RC_ERR_DESIGN_NOTFOUND); // No design is found, return Error
 }
 

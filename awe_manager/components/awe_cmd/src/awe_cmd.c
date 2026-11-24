@@ -453,6 +453,14 @@ int awecmd_response_getData(struct awecmd_st *ctx_p, void *values, unsigned int 
         case PFID_GetCores2:
             error_code_ptr = &ctx_p->response_buffer_p[1];
             data_ptr = &ctx_p->response_buffer_p[1];
+            // word[1] is either an error code (< 0) or the nr of instances (>= 0);
+            // the instance list following it must fit into the received packet
+            if (((INT32)ctx_p->response_buffer_p[1] >= 0) && (ctx_p->response_buffer_p[1] > (packet_size - 3U)))
+            {
+                AWE_CMD_LOGE("Number of instances %u does not fit into packet_size=%u for PFID=%u",
+                    ctx_p->response_buffer_p[1], packet_size, last_pfid);
+                return AWECMD_RC_ERR;
+            }
             payload_sz_in_words = ctx_p->response_buffer_p[1] + 1;  // copy nr instances + itself
             break;
         case PFID_GetCIModuleCount:

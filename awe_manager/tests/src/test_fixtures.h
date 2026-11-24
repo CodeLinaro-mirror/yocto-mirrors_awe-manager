@@ -118,12 +118,11 @@ public:
 	bool MockEventCategoryTrigger(unsigned category)
 	{
 		std::string payload = "category" + std::to_string(category);
+		aweevent_header hdr = {};  // all other header fields are zero
 		hdr.eventCategory = category;
-		hdr.dataSize = sizeof(payload);
+		hdr.dataSize = payload.size() + 1;  // string including its terminating NUL
 		return mgrevent_dispatcher(&hdr, payload.c_str(), m_ctx) == awemgr_RC_OK;
 	}
-	aweevent_header hdr;
-	std::string payload;
 	uint32_t category0EventCount = 0, category1EventCount = 0, eventListenerCount = 0;
 };
 

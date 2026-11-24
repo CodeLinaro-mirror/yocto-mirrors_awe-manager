@@ -1,0 +1,13 @@
+# AWC file with Designer's default range for a volume gain (-90 .. 0, step 0.1),
+# used to quantize with range information that went through the AWC parser
+_INFO_,version,0.0.1
+_INFO_,description,Range test AWC File
+_INFO_,nr_awb,1
+_INFO_,nr_mod,1
+_INFO_,nr_ctl,1
+_INFO_,ctl_delimiter,.
+_AWB_,0,Main,range_design.awb
+
+_MOD_,Volume,2270400520,1
+#_CTL_,name,handle,size,offset,def,min,max,step,type
+_CTL_,Volume.gain,2270400520,1,0,0,-90,0,0.1,float

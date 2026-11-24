@@ -70,7 +70,8 @@ protected:
     {
         FILE *fp = fopen(name.c_str(), "w");
         ASSERT_NE(fp, nullptr) << name;
-        ASSERT_GT(fputs(content.c_str(), fp), 0) << name;
+        // fputs() returns a non-negative value on success (MSVC: 0, glibc: >0), EOF on error
+        ASSERT_NE(fputs(content.c_str(), fp), EOF) << name;
         (void) fclose(fp);
         m_files.push_back(name);
     }

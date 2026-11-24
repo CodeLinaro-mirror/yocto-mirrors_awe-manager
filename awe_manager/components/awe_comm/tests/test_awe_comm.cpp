@@ -7,26 +7,36 @@
 #include <thread>
 #include <chrono>
 #include <iostream>
-#include <filesystem>
-#include <system_error>
+#include <cstdio>
 
 #define TEST_MAX_AWE_COMM_CHANNELS  2 // ugly, but awe_ctrl_internal.h is not accessible from test code, and we want to avoid hardcoding this value in test code as well
+
+/* Trace dump base names; relative paths keep the tests platform agnostic, the
+ * files are created in the working directory of the test run (ctest: build dir) */
+#define TEST_TRACE_FILE          "comm-dump.awb"
+#define TEST_TRACE_FILE_CHANGED  "comm-dump-changed.awb"
 
 /* ****************************************************************************
  * HELPER FUNCTIONS
  * ***************************************************************************/
-namespace fs = std::filesystem;
 
-static bool same_file_size(const fs::path& p1, const fs::path& p2) {
-    std::error_code ec;
+/* returns the size of a file in bytes, or -1 if the file cannot be accessed */
+static long file_size(const char* path) {
+    long size = -1;
+    FILE* fp = fopen(path, "rb");
+    if (fp != nullptr) {
+        if (fseek(fp, 0, SEEK_END) == 0) {
+            size = ftell(fp);
+        }
+        fclose(fp);
+    }
+    return size;
+}
 
-    std::uintmax_t size1 = fs::file_size(p1, ec);
-    if (ec) return false;
-
-    std::uintmax_t size2 = fs::file_size(p2, ec);
-    if (ec) return false;
-
-    return size1 == size2;
+static bool same_file_size(const char* p1, const char* p2) {
+    long size1 = file_size(p1);
+    long size2 = file_size(p2);
+    return (size1 >= 0) && (size1 == size2);
 }
 
 /* ****************************************************************************
@@ -91,15 +101,7 @@ class AweCommTestFixture: public testing::Test
 
 void AweCommTestFixture::SetUp()
 {
-	const char* awb_file = NULL;
-	//TODO: use c++ 17 filesystem
-#ifdef WIN32
-	// Windows: Use GetTempPath or a hardcoded path
-	awb_file = "C:\\temp\\comm-dump.awb";
-#else
-	// Unix-like: Use /tmp directory
-	awb_file = "/tmp/comm-dump.awb";
-#endif
+	const char* awb_file = TEST_TRACE_FILE;
 
 	ASSERT_EQ(aweconfig_create(&cfg_p), AWECFG_RC_OK);
 	ASSERT_EQ(awecomm_register_configs(cfg_p), AWECFG_RC_OK);
@@ -488,13 +490,8 @@ TEST_F(AweCommTestFixture, TraceInfoBigResponseBuffer)
 TEST_F(AweCommTestFixture, TraceSplitFiles)
 {
 	// SetUp() configured mgr.comm.trace.file with the basename below
-#ifdef WIN32
-	const char* tx_path = "C:\\temp\\comm-dump.awb.tx";
-	const char* rx_path = "C:\\temp\\comm-dump.awb.rx";
-#else
-	const char* tx_path = "/tmp/comm-dump.awb.tx";
-	const char* rx_path = "/tmp/comm-dump.awb.rx";
-#endif
+	const char* tx_path = TEST_TRACE_FILE ".tx";
+	const char* rx_path = TEST_TRACE_FILE ".rx";
 
 	unsigned int response_buffer[1024];
 	unsigned int request_buffer[2] = {0x0002007f, 0x0002007f}; // get nr cores (2 words, 1 word without CRC)
@@ -539,19 +536,11 @@ TEST_F(AweCommTestFixture, TraceSplitFilesChange)
 {
 	// SetUp() configured mgr.comm.trace.file with the basename below,
 	// defining a second set of TX and RX dump files to be created when the config is changed
-#ifdef WIN32
-	const char* tx_path = "C:\\temp\\comm-dump.awb.tx";
-	const char* rx_path = "C:\\temp\\comm-dump.awb.rx";
-	const char* awb_file_changed = "C:\\temp\\comm-dump-changed.awb";
-	const char* tx_path_changed = "C:\\temp\\comm-dump-changed.awb.tx";
-	const char* rx_path_changed = "C:\\temp\\comm-dump-changed.awb.rx";
-#else
-	const char* tx_path = "/tmp/comm-dump.awb.tx";
-	const char* rx_path = "/tmp/comm-dump.awb.rx";
-	const char* awb_file_changed = "/tmp/comm-dump-changed.awb";
-	const char* tx_path_changed = "/tmp/comm-dump-changed.awb.tx";
-	const char* rx_path_changed = "/tmp/comm-dump-changed.awb.rx";
-#endif
+	const char* tx_path = TEST_TRACE_FILE ".tx";
+	const char* rx_path = TEST_TRACE_FILE ".rx";
+	const char* awb_file_changed = TEST_TRACE_FILE_CHANGED;
+	const char* tx_path_changed = TEST_TRACE_FILE_CHANGED ".tx";
+	const char* rx_path_changed = TEST_TRACE_FILE_CHANGED ".rx";
 
 	unsigned int response_buffer[1024];
 	unsigned int request_buffer[2] = {0x0002007f, 0x0002007f}; // get nr cores (2 words, 1 word without CRC)

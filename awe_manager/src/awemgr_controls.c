@@ -116,31 +116,72 @@ enum awemgr_rc  awemgr_control_write(struct awemgr_ctx *ctx_p,
     }
 
     enum awemgr_rc rc = awemgr_RC_ERR;
+    struct awemgr_data *mgr_p = ctx_p->parent;
+    bool quantize = false;
+    // control data is a sequence of 32 bit words, whatever the type of the control
+    const uint32_t *wData_p = (const uint32_t *)data;
 
-    if (ctx_p->parent->range_check_enabled && ctl_p->checkRange)
+    if (mgr_p->range_check_enabled && ctl_p->checkRange)
     {
         for (unsigned int i = 0; i < data_sz; i++)
         {
-            rc = check_value_range(data, i, ctl_p);
-            if (rc != awemgr_RC_OK)
-                return rc;
+            // a NaN is never valid: rejected in both modes before anything is sent
+            if (control_value_is_nan(wData_p, i, ctl_p))
+            {
+                AWEMGR_API_LOGE("Value at index %u is not a number for control: %s", i, control_name);
+                return awemgr_RC_ERR_INVALID_VAL;
+            }
+            if (mgr_p->range_check_strict)
+            {
+                rc = check_value_range(wData_p, i, ctl_p);
+                if (rc != awemgr_RC_OK)
+                {
+                    return rc;
+                }
+            }
         }
+        quantize = !mgr_p->range_check_strict;
     }
     int tunnel_address = ctl_p->module->tunnelAddress;
     struct awecmd_st *buf_p = NULL;
 
-    AWEMGR_FAIL_ON_ACQUIRE_BUFFER(awecomm_get_cmdbuf(ctx_p->parent->comm_2_awe, tunnel_address, &buf_p));
+    AWEMGR_FAIL_ON_ACQUIRE_BUFFER(awecomm_get_cmdbuf(mgr_p->comm_2_awe, tunnel_address, &buf_p));
 
     unsigned int nr_words_in_buf = (unsigned int) (AWECMD_REQUESTBUFFER_SZ(buf_p) - 6);
+    if (quantize && (nr_words_in_buf > mgr_p->write_scratch_words))
+    {
+        // can't happen: all tuning buffers have the size the scratch buffer was allocated with
+        AWEMGR_API_LOGE("Scratch buffer too small: %u words, %u needed", mgr_p->write_scratch_words, nr_words_in_buf);
+        (void) awecomm_release_lock(mgr_p->comm_2_awe);
+        return awemgr_RC_ERR;
+    }
     unsigned int nr_words_left = data_sz;
+    unsigned int nr_clipped = 0U;
 
-    unsigned int *wData_p = (unsigned int*)data;
     while(nr_words_left > 0)
     {
         unsigned int nr_words_chunk = (nr_words_left > nr_words_in_buf) ? nr_words_in_buf : nr_words_left;
         bool last = nr_words_left <= nr_words_in_buf ? true : false;
 
-        awecmd_setValue(buf_p, (tunnel_address != 0) ? 0 : ctx_p->instanceId, ctl_p->handle, wData_p, offset, nr_words_chunk, last);
+        // quantize into the scratch buffer, the caller's data stays unchanged
+        const uint32_t *chunk_p = wData_p;
+        if (quantize)
+        {
+            for (unsigned int i = 0; i < nr_words_chunk; i++)
+            {
+                bool clipped = false;
+                // NaN has been rejected above, so this can't fail
+                (void) quantize_value(&wData_p[i], &mgr_p->write_scratch_p[i], (data_sz - nr_words_left) + i, ctl_p,
+                                      &clipped);
+                if (clipped)
+                {
+                    nr_clipped++;
+                }
+            }
+            chunk_p = mgr_p->write_scratch_p;
+        }
+
+        awecmd_setValue(buf_p, (tunnel_address != 0) ? 0 : ctx_p->instanceId, ctl_p->handle, chunk_p, offset, nr_words_chunk, last);
 
         rc = safe_transact(ctx_p->parent->comm_2_awe, buf_p, NULL, 0, NULL);
         if (rc != awemgr_RC_OK)
@@ -153,6 +194,13 @@ enum awemgr_rc  awemgr_control_write(struct awemgr_ctx *ctx_p,
         wData_p += nr_words_chunk;
     }
     (void) awecomm_release_lock(ctx_p->parent->comm_2_awe);
+
+    // one warning per write, logged after the lock is released; each value is logged at debug level
+    if (nr_clipped > 0U)
+    {
+        AWEMGR_API_LOGW("%u of %u values clipped to the allowed range [%f .. %f] for control: %s",
+                        nr_clipped, data_sz, ctl_p->range.min, ctl_p->range.max, control_name);
+    }
     return rc;
 }
 
@@ -166,6 +214,9 @@ enum awemgr_rc  awemgr_control_read_partial(struct awemgr_ctx *ctx_p,
     enum awemgr_vartype *type_p)
 {
     AWEMGR_FAIL_ON_HANDLE_NULL(ctx_p);
+    AWEMGR_FAIL_ON_HANDLE_NULL(response_buffer);
+    AWEMGR_FAIL_ON_HANDLE_NULL(response_buffer_filled);
+    *response_buffer_filled = 0;
 
     AWEMGR_API_LOGI("Read from '%s'", control_name);
     awc_ctl_t *ctl_p = awc_get_control_from_awc(ctx_p->awc, control_name);
@@ -187,7 +238,7 @@ enum awemgr_rc  awemgr_control_read_partial(struct awemgr_ctx *ctx_p,
     if (nr_words_to_read > (ctl_p->size - offset))
     {
         AWEMGR_API_LOGW("Trying to read more words from control: %s has %d words left at offset %u, %d wanted. Truncating!",
-            control_name, (ctl_p->size - offset), offset, response_buffer_size);
+            control_name, (ctl_p->size - offset), offset, nr_words_to_read);
         nr_words_to_read = (ctl_p->size - offset);
     }
 
@@ -207,14 +258,25 @@ enum awemgr_rc  awemgr_control_read_partial(struct awemgr_ctx *ctx_p,
     while (nr_words_to_read > 0)
     {
         unsigned int nr_words_chunk = (nr_words_to_read > nr_words_in_buf) ? nr_words_in_buf : nr_words_to_read;
+        unsigned int nr_words_chunk_received = 0;
 
         awecmd_getValue(buf_p, (tunnel_address != 0) ? 0 : ctx_p->instanceId, ctl_p->handle, current_offset, nr_words_chunk, first);
 
+        // limit the copy to the slot reserved for this chunk; an oversized response is truncated
         rc = safe_transact(ctx_p->parent->comm_2_awe, buf_p,
-            &((unsigned int*)response_buffer)[output_offset], response_buffer_size, response_buffer_filled);
+            &((unsigned int*)response_buffer)[output_offset], nr_words_chunk, &nr_words_chunk_received);
 
         if (rc != awemgr_RC_OK)
         {
+            break;
+        }
+
+        // a short response would leave a gap in the output buffer
+        if (nr_words_chunk_received != nr_words_chunk)
+        {
+            AWEMGR_API_LOGE("Unexpected response size for control: %s. %u words requested, %u received",
+                control_name, nr_words_chunk, nr_words_chunk_received);
+            rc = awemgr_RC_ERR;
             break;
         }
 
@@ -222,7 +284,7 @@ enum awemgr_rc  awemgr_control_read_partial(struct awemgr_ctx *ctx_p,
         nr_words_to_read -= nr_words_chunk;
         output_offset += nr_words_chunk;
         current_offset += nr_words_chunk;
-        words_received += *response_buffer_filled;
+        words_received += nr_words_chunk_received;
     }
     (void) awecomm_release_lock(ctx_p->parent->comm_2_awe);
 

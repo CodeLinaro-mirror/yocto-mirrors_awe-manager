@@ -224,6 +224,31 @@ Those have been added on top of the (customer) `feat` items above.
     report an error to the caller. Both indices are encoded in the tuning message
     header, so an out of range index shall not be passed on to message construction.
 
+- id: req~AWEMGR.ControlReadResponseValidation~1
+  needs: itest
+  description: |
+    When reading a control, AWE-Manager shall copy at most the number of words requested
+    from AWECore into the caller's buffer, also if AWECore answers with more data. An answer
+    with fewer words than requested shall be reported as an error, with no data reported
+    to the caller.
+
+- id: req~AWEMGR.InstanceCountValidation~1
+  needs: itest
+  description: |
+    AWE-Manager shall validate the number of AWE instances reported by AWECore before
+    using it. A count larger than MAX_AWEMGR_INSTANCES, or larger than the number of
+    instance ids actually received, shall be reported as an error by the APIs relying
+    on it (e.g. awemgr_reset_state_all(), awemgr_get_target_info()), without sending
+    further commands to AWECore. The validated count and instance ids shall be kept per
+    call, so concurrent calls cannot change them.
+
+- id: req~AWEMGR.TargetInfoErrorPropagation~1
+  needs: itest
+  description: |
+    When querying the information of an AWE instance fails, awemgr_get_target_info()
+    shall return that error to the caller, and the reported number of instances shall
+    only count the instances whose information was completely retrieved.
+
 - id: req~AWEMGR.SubcanvasLoadUnloadDesign~1
   needs: itest
   description: |
@@ -239,12 +264,43 @@ Those have been added on top of the (customer) `feat` items above.
   description: |
     It must be supported to reset AWE Core internal states.
 
-- id: req~AWEMGR.ControlRangeCheck~1
+- id: req~AWEMGR.ControlRangeCheck~2
   needs: itest
   description: |
-    When an application uses values for named control (see `req~AWEMGR.Named_Access~1`), which are outside of
-    the range information specified by Designer, no write access to AWE Core shall happen and an error
-    shall be returned. The check applies to scalar values and arrays.
+    When an application writes values for a named control (see `req~AWEMGR.Named_Access~1`) that
+    don't match the range information specified by Designer, AWE-Manager shall by default adjust
+    them before writing: a value outside [min .. max] is clipped to the limit, with one warning
+    per write reporting the number of clipped values, a
+    value between two steps is rounded silently to the nearest point of the grid min + n * |step|,
+    with halfway values going to the higher grid point. If max is not on the grid, max stays
+    allowed. Values are compared with a tolerance covering the representation error of their
+    type, so the value closest to a limit (e.g. FRACT32 0.1) is not clipped. A
+    float NaN shall be rejected with an error and nothing written. The application's data shall
+    not be modified. This applies to scalar values and arrays.
+    '~2': values are adjusted instead of rejected; the old behavior is `req~AWEMGR.ControlRangeCheckStrictMode~1`.
+
+- id: req~AWEMGR.ControlRangeCheckStrictMode~1
+  needs: itest
+  description: |
+    With the configuration item `mgr.api.range_check.mode` set to `strict`, a value that doesn't
+    match the range information shall make the write fail with an error, and no write access to
+    AWE Core shall happen. A value matches if the default mode would write it unchanged, so the
+    same tolerances apply. As in the default mode, a float NaN shall be rejected.
+
+- id: req~AWEMGR.ConfigListenerRelease~1
+  needs: itest
+  description: |
+    When AWE-Manager is exited, or its initialization fails, it shall unregister all of its
+    configuration listeners, so that changing a configuration provided by the application
+    afterwards never accesses the released manager.
+
+- id: req~AWEMGR.FixedPointConversion~1
+  needs: itest
+  description: |
+    Converting a float value to FRACT32 (Q1.31) or FRACT16 (Q1.15) shall round to the nearest
+    representable value and saturate at the limits of the format: 1.0 and above give the largest
+    representable value, -1.0 and below give -1.0. A NaN shall give 0. The conversion shall never
+    overflow.
 
 - id: req~AWEMGR.ControlRangeCheckArraysSetting~1
   needs: itest

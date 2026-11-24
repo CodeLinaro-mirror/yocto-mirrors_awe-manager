@@ -58,6 +58,7 @@
     if (data_sz_in_words > nr_words_avail_in_buf) {
         AWEMGR_API_LOGE("Payload size (%d) given does not fit into the transmission buffer (%d)!",
             data_sz_in_words, nr_words_avail_in_buf);
+        (void) awecomm_release_lock(ctx_p->parent->comm_2_awe);
         return awemgr_RC_ERR;  // todo: add correct error code
     }
 

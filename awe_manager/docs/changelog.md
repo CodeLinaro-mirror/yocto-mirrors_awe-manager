@@ -2,6 +2,28 @@
 
 This is a brief summary of changes to the AWE Manager release package.
 
+## Version 1.2.0
+
+Released: 2026-11-24
+
+- **CHG**: **Behavior change** of [awemgr_control_write()](/AweMgrHdrDocs/awe__manager_8h/#function-awemgr_control_write): a value that doesn't match the range information from Designer is no longer rejected with `awemgr_RC_ERR_INVALID_VAL`. A value outside [min .. max] is clipped to the limit and one warning per write is logged; a value between two steps is rounded silently to the nearest step, a value exactly halfway goes to the higher step. E.g. with Designer's defaults for a volume gain (min=-90, max=0, step=0.1), -0.83 is written as -0.8 instead of failing. A value that misses a limit only by the precision of its type, e.g. the FRACT32 value closest to 0.1, is not clipped. The application's data is not modified. A float NaN is rejected in both modes; before, it was written to AWECore when the step check passed. The previous behavior can be restored with the new configuration item `mgr.api.range_check.mode` set to `strict`. In this mode a value is accepted if it would be written unchanged in the default mode, which fixes valid float values being rejected because of their limited precision (e.g. -45.3 or -89.9 with step 0.1); a max that is not on the step grid is now accepted as well.
+
+- **FIX**: The range information of float controls is read from the AWC file with double precision. Before, a step such as 0.1 was stored with the error of a float, which added up over the steps from min, so that e.g. on a volume gain (-90 .. 0, step 0.1) -0.85 was rounded to -0.9 and -0.8 was changed to -0.79999864. The range information returned by the API is unchanged.
+
+- **FIX**: [awemgr_exit()](/AweMgrHdrDocs/awe__manager_8h/#function-awemgr_exit), and [awemgr_init()](/AweMgrHdrDocs/awe__manager_8h/#function-awemgr_init) when it fails, now unregister the configuration listeners of AWE Manager. Before, changing `mgr.api.range_check` on a configuration provided by the application after the manager was gone wrote into freed memory.
+
+- **FIX**: AWEMgr-Shell: `set_value` on a FRACT32 control with a value of 1.0 or more overflowed the conversion to fixed point and could write -1.0 instead of the largest value. Values are now saturated to the largest representable value, and rounded to the nearest one instead of truncated (FRACT16 already rounded).
+
+- **FIX**: [awemgr_send_command()](/AweMgrHdrDocs/awe__manager_8h/#function-awemgr_send_command) no longer keeps the communication to AWECore locked when it rejects a payload that does not fit into the tuning buffer. Previously, every following API call waited for the communication timeout and then failed.
+
+- **FIX**: [awemgr_control_read()](/AweMgrHdrDocs/awe__manager_8h/#function-awemgr_control_read) and [awemgr_control_read_partial()](/AweMgrHdrDocs/awe__manager_8h/#function-awemgr_control_read_partial) no longer write more words into the caller's buffer than requested when AWECore answers with more data than asked for. For reads larger than one tuning buffer, such an answer could previously write beyond the end of the caller's buffer. An answer with fewer words than requested is now reported as `awemgr_RC_ERR` instead of returning a buffer with a gap. On any error, the number of filled words is reported as 0.
+
+- **FIX**: [awemgr_reset_state_all()](/AweMgrHdrDocs/awe__manager_8h/#function-awemgr_reset_state_all) and [awemgr_get_target_info()](/AweMgrHdrDocs/awe__manager_8h/#function-awemgr_get_target_info) now validate the number of AWE instances reported by AWECore. A corrupted answer, with a count exceeding the received instance ids or `MAX_AWEMGR_INSTANCES`, is reported as `awemgr_RC_ERR`; previously it could cause an out-of-bounds memory access and crash the calling process. `awemgr_get_target_info()` also no longer allows AWECore answers to overflow its internal buffers. Both APIs no longer share an internal buffer for the instance list, so they can safely be called from several threads at the same time.
+
+- **FIX**: [awemgr_get_target_info()](/AweMgrHdrDocs/awe__manager_8h/#function-awemgr_get_target_info) now returns the error of a failing per-instance query instead of `awemgr_RC_OK`. In that case `nr_awe_instances` only counts the instances whose information was completely retrieved.
+
+- **FIX**: The test suite builds and runs on Windows (MSVC) again. Tests no longer depend on C++17 `std::filesystem` or POSIX socket headers; communication trace dumps are written to the test's working directory instead of `/tmp` or `C:\temp`.
+
 ## Version 1.1.0
 
 Released: 2026-10-05

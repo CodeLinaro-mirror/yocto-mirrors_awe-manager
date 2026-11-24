@@ -90,6 +90,16 @@ typedef struct awemgr_data {
 
     // If true, range/step checking will be performed in awemgr_control_write. This flag is linked to config "mgr.api.range_check"
     bool range_check_enabled;
+
+    // If true, a value not matching the range information makes awemgr_control_write fail (old behavior);
+    // otherwise it is clipped and rounded to the step. This flag is linked to config "mgr.api.range_check.mode"
+    bool range_check_strict;
+
+    // Scratch buffer receiving the quantized values of one chunk in awemgr_control_write, so that the
+    // caller's data is never modified. Allocated in awemgr_init() with the size of the tuning request
+    // buffer; only used while the communication lock is held.
+    uint32_t *write_scratch_p;
+    unsigned int write_scratch_words;
 } awemgr_data;
 
 #endif // INCLUSION_GUARD_AWE_MANAGER_INTERNAL_TYPES_AWEMGRCTX_H

@@ -410,6 +410,48 @@ TEST_F(AweCmdTestFixture, ResponseHandling_CpuCores)
     ASSERT_EQ(response[2], 0x5678);
 }
 
+/**
+```yaml
+- id: utest~AWEMGR.Cmd.ResponseHandlingCpuCoresInvalid~1
+  covers: dsn~AWEMGR.AWECMD.GetCoresResponseValidation~1
+  description: |
+    Checks that a PFID_GetCores2 response announcing more instances than the packet
+    holds is rejected without copying data, while a negative value is still reported
+    as AWE-Core error.
+```
+*/
+TEST_F(AweCmdTestFixture, ResponseHandling_CpuCoresInvalid)
+{
+    const unsigned int untouched = 0xdeadbeef;
+    unsigned int response[3] = {untouched, untouched, untouched};
+    unsigned int nr_words_obtained = 99;
+    unsigned int crc_dummy = 0xaffe;
+
+    msg_buffer.buffer_p[0] = 127;  // "simulate" that we sent this command; 127 = PFID_GetCores2
+
+    // garbage count (~774 million) in a packet holding only 2 instance ids
+    unsigned int ref_garbage[5] = {5 << 16, 0x2E2A2B2C, 0x1234, 0x5678, crc_dummy};
+    memcpy (msg_buffer.response_buffer_p, ref_garbage, sizeof(ref_garbage));
+    ASSERT_EQ(awecmd_response_getData(&msg_buffer, response, 3, &nr_words_obtained), AWECMD_RC_ERR);
+    ASSERT_EQ(nr_words_obtained, 0);
+    ASSERT_EQ(response[0], untouched);
+
+    // count exceeds the packet by one instance id
+    unsigned int ref_short[5] = {5 << 16, 3, 0x1234, 0x5678, crc_dummy};
+    memcpy (msg_buffer.response_buffer_p, ref_short, sizeof(ref_short));
+    nr_words_obtained = 99;
+    ASSERT_EQ(awecmd_response_getData(&msg_buffer, response, 3, &nr_words_obtained), AWECMD_RC_ERR);
+    ASSERT_EQ(nr_words_obtained, 0);
+    ASSERT_EQ(response[0], untouched);
+
+    // negative value is an AWE-Core error code, not a count
+    unsigned int ref_error[4] = {4 << 16, 0xffffffff, 0x1234, crc_dummy};
+    memcpy (msg_buffer.response_buffer_p, ref_error, sizeof(ref_error));
+    nr_words_obtained = 99;
+    ASSERT_EQ(awecmd_response_getData(&msg_buffer, response, 3, &nr_words_obtained), AWECMD_RC_AWE_ERR);
+    ASSERT_EQ(nr_words_obtained, 0);
+}
+
 
 /**
 ```yaml

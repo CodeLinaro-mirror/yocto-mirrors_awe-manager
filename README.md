@@ -224,6 +224,8 @@ To publish the source to the public DSP Concepts repository for AWE-Manager exec
 
 - `./scripts/publish-tag.sh <tag>`
 
+Each release is added as one commit on top of the public `main` branch and holds exactly the content of the tag (local untracked or modified files are not published). Use `--force <tag>` to re-publish the latest public release.
+
 ## Addons and Applications
 
 An addon is an optional part of AWE-Manager. They can be enabled or disabled by compile flags, like AWEMGR_BUILD_ADDONS.
